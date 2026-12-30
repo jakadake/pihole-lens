@@ -9,8 +9,10 @@ Seam intent:
 
 from __future__ import annotations
 
+import json
 import logging
 import math
+import urllib.parse
 from dataclasses import dataclass
 from enum import Enum
 
@@ -118,8 +120,11 @@ class QueryEvent:
                 normalized,
             )
             object.__setattr__(self, "domain", normalized)
-        if not isinstance(self.client_ip, str) or not self.client_ip or not self.client_ip.strip():
+        if not isinstance(self.client_ip, str) or not self.client_ip.strip():
             raise ValueError("QueryEvent.client_ip must be non-empty")
+        cleaned_ip = self.client_ip.strip()
+        if cleaned_ip != self.client_ip:
+            object.__setattr__(self, "client_ip", cleaned_ip)
 
 
 @dataclass(frozen=True, slots=True)
@@ -190,3 +195,110 @@ class PiHoleAuthError(PiHoleAdapterError):
 
 class PiHoleUnreachableError(PiHoleAdapterError):
     """Raised on network timeouts, connection refused, or 5xx from Pi-hole v6."""
+
+
+_VALID_UNDO_ACTIONS = frozenset({"add_rule", "delete_rule", "toggle_rule"})
+_VALID_INVERSE_METHODS = frozenset({"POST", "PATCH", "DELETE"})
+
+
+@dataclass(frozen=True, slots=True)
+class ClientCount:
+    """Aggregated query volume for a single LAN client within a rollup window."""
+
+    client_ip: str
+    client_name: str | None
+    total_queries: int
+    blocked_queries: int
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.client_ip, str) or not self.client_ip.strip():
+            raise ValueError("ClientCount.client_ip must be non-empty")
+        if self.client_name is not None and not isinstance(self.client_name, str):
+            raise ValueError("ClientCount.client_name must be a string or None")
+        if not _is_strict_int(self.total_queries) or not _is_strict_int(self.blocked_queries):
+            raise ValueError("ClientCount counts must be non-boolean integers")
+        if self.total_queries < 0 or self.blocked_queries < 0:
+            raise ValueError("ClientCount counts must be non-negative")
+        if self.blocked_queries > self.total_queries:
+            raise ValueError("ClientCount.blocked_queries cannot exceed total_queries")
+
+
+@dataclass(frozen=True, slots=True)
+class UndoLogEntry:
+    """Inverse mutation record enabling idempotent one-tap rollback (ARCHITECTURE.md §2).
+
+    Invariants:
+    - `inverse_endpoint` must stay strictly within local `/api/` without whitespace
+      or control characters so rollback replay cannot be redirected off-API.
+    - `inverse_payload_json` must be valid serialized JSON so replay never fails mid-flight.
+    """
+
+    entry_id: int | None
+    created_at_epoch: float
+    action: str
+    inverse_method: str
+    inverse_endpoint: str
+    inverse_payload_json: str
+    target_summary: str
+    rolled_back: bool = False
+    rolled_back_at_epoch: float | None = None
+
+    def __post_init__(self) -> None:
+        if self.entry_id is not None and (
+            not _is_strict_int(self.entry_id) or self.entry_id <= 0
+        ):
+            raise ValueError("UndoLogEntry.entry_id must be None or a positive integer")
+        if not is_finite_number(self.created_at_epoch) or self.created_at_epoch < 0:
+            raise ValueError("UndoLogEntry.created_at_epoch must be finite and non-negative")
+        if self.action not in _VALID_UNDO_ACTIONS:
+            raise ValueError(f"Unsupported undo action: {self.action!r}")
+        if self.inverse_method not in _VALID_INVERSE_METHODS:
+            raise ValueError(f"Unsupported inverse HTTP method: {self.inverse_method!r}")
+        if (
+            not isinstance(self.inverse_endpoint, str)
+            or not self.inverse_endpoint.startswith("/api/")
+            or any(not (0x21 <= ord(ch) <= 0x7E) for ch in self.inverse_endpoint)
+        ):
+            raise ValueError("UndoLogEntry.inverse_endpoint must be a printable '/api/' path")
+        unquoted_endpoint = urllib.parse.unquote(self.inverse_endpoint)
+        raw_path = urllib.parse.urlparse(self.inverse_endpoint).path
+        unquoted_path = urllib.parse.urlparse(unquoted_endpoint).path
+        if (
+            "#" in self.inverse_endpoint
+            or "#" in unquoted_endpoint
+            or "\\" in self.inverse_endpoint
+            or "\\" in unquoted_endpoint
+            or not unquoted_path.startswith("/api/")
+            or ".." in raw_path.split("/")
+            or ".." in unquoted_path.split("/")
+        ):
+            raise ValueError(
+                "UndoLogEntry.inverse_endpoint must not contain path traversal, backslashes, or fragments"
+            )
+        if not isinstance(self.inverse_payload_json, str):
+            raise ValueError("UndoLogEntry.inverse_payload_json must be a JSON string")
+        try:
+            parsed_payload = json.loads(self.inverse_payload_json)
+        except json.JSONDecodeError as exc:
+            raise ValueError("UndoLogEntry.inverse_payload_json must be valid JSON") from exc
+        if not isinstance(parsed_payload, dict):
+            raise ValueError("UndoLogEntry.inverse_payload_json must decode to a JSON object")
+        if not isinstance(self.target_summary, str) or not self.target_summary.strip():
+            raise ValueError("UndoLogEntry.target_summary must be non-empty")
+        if not isinstance(self.rolled_back, bool):
+            raise ValueError("UndoLogEntry.rolled_back must be a boolean")
+        if self.rolled_back_at_epoch is not None and (
+            not is_finite_number(self.rolled_back_at_epoch)
+            or self.rolled_back_at_epoch < 0
+        ):
+            raise ValueError(
+                "UndoLogEntry.rolled_back_at_epoch must be None or finite non-negative"
+            )
+        if self.rolled_back != (self.rolled_back_at_epoch is not None):
+            raise ValueError(
+                "UndoLogEntry.rolled_back_at_epoch must be set iff rolled_back is True"
+            )
+
+
+class RollupStoreError(Exception):
+    """Base exception for all Seam 2 (RollupStore) persistence failures."""

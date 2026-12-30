@@ -216,6 +216,9 @@ class HttpPiHoleApiAdapterTest(unittest.TestCase):
                 return
 
             def do_POST(self) -> None:
+                length = int(self.headers.get("Content-Length", "0"))
+                if length:
+                    self.rfile.read(length)
                 body = json.dumps({
                     "session": {"valid": True, "sid": "abc\r\nX-Evil: 1", "csrf": "c", "validity": 300}
                 }).encode("utf-8")
@@ -258,6 +261,9 @@ class HttpPiHoleApiAdapterTest(unittest.TestCase):
                 return
 
             def do_POST(self) -> None:
+                length = int(self.headers.get("Content-Length", "0"))
+                if length:
+                    self.rfile.read(length)
                 body = json.dumps({
                     "session": {"valid": True, "sid": "safe-sid", "csrf": "c", "validity": 300}
                 }).encode("utf-8")

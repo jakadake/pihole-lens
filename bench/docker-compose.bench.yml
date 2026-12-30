@@ -1,0 +1,55 @@
+# Pi-hole Lens — Virtual DNS Blocker & Hardware-Envelope Benchmark Lab (DEC-011)
+#
+# Run one profile at a time with your target Raspberry Pi hardware cap:
+#   Pi Zero 2 W: MEM_LIMIT=512m CPU_LIMIT=1.0
+#   Pi 3B+ / 4:  MEM_LIMIT=1g   CPU_LIMIT=2.0
+#   Pi 4 / 5:    MEM_LIMIT=4g   CPU_LIMIT=4.0
+#
+# Example (PowerShell):
+#   $env:MEM_LIMIT="512m"; $env:CPU_LIMIT="1.0"; docker compose -f bench/docker-compose.bench.yml --profile pihole up -d
+#   python bench/bench_dns_latency.py --host 127.0.0.1 --port 5353 --count 200
+#   docker stats --no-stream
+
+services:
+  pihole-v6:
+    image: pihole/pihole:latest
+    container_name: pihole-lens-bench-pihole
+    profiles: ["pihole"]
+    ports:
+      - "127.0.0.1:5353:53/udp"
+      - "127.0.0.1:5353:53/tcp"
+      - "127.0.0.1:8080:80/tcp"
+    environment:
+      TZ: "UTC"
+      FTLCONF_webserver_api_password: "${PIHOLE_BENCH_PASSWORD:-bench-only-change-me}"
+      FTLCONF_dns_upstreams: "1.1.1.1;9.9.9.9"
+    mem_limit: "${MEM_LIMIT:-512m}"
+    cpus: "${CPU_LIMIT:-1.0}"
+    restart: "no"
+
+  adguard-home:
+    image: adguard/adguardhome:latest
+    container_name: pihole-lens-bench-adguard
+    profiles: ["adguard"]
+    ports:
+      - "127.0.0.1:5354:53/udp"
+      - "127.0.0.1:5354:53/tcp"
+      - "127.0.0.1:8081:3000/tcp"
+      - "127.0.0.1:8082:80/tcp"
+    mem_limit: "${MEM_LIMIT:-512m}"
+    cpus: "${CPU_LIMIT:-1.0}"
+    restart: "no"
+
+  technitium-dns:
+    image: technitium/dns-server:latest
+    container_name: pihole-lens-bench-technitium
+    profiles: ["technitium"]
+    ports:
+      - "127.0.0.1:5355:53/udp"
+      - "127.0.0.1:5355:53/tcp"
+      - "127.0.0.1:5380:5380/tcp"
+    environment:
+      DNS_SERVER_DOMAIN: "pihole-lens-bench.local"
+    mem_limit: "${MEM_LIMIT:-512m}"
+    cpus: "${CPU_LIMIT:-1.0}"
+    restart: "no"
